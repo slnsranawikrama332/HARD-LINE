@@ -7,12 +7,12 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 
 const firebaseConfig = {
-    apiKey: "AIzaSyBskxCjh93LyX7G0g_U5KtdTkbnJ7pUYbc",
-    authDomain: "hard-line-v3.firebaseapp.com",
-    projectId: "hard-line-v3",
-    storageBucket: "hard-line-v3.firebasestorage.app",
-    messagingSenderId: "655285227110",
-    appId: "1:655285227110:web:2b9ba0bcb7389bd3da67a7"
+  apiKey: "AIzaSyAbWPEp4bo43Js7jYii6wm1FqxZzacbeBo",
+  authDomain: "hard-line-ranawickrama.firebaseapp.com",
+  projectId: "hard-line-ranawickrama",
+  storageBucket: "hard-line-ranawickrama.firebasestorage.app",
+  messagingSenderId: "142344998720",
+  appId: "1:142344998720:web:b109da5069c1cb98c274a5"
 };
 
 const app = initializeApp(firebaseConfig);
