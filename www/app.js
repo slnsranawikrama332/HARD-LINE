@@ -1,11 +1,20 @@
 import {
     auth,
+    db,
     signInWithEmailAndPassword,
     signOut,
-    onAuthStateChanged
+    onAuthStateChanged,
+    collection,
+    doc,
+    addDoc,
+    updateDoc,
+    deleteDoc,
+    onSnapshot,
+    writeBatch,
+    serverTimestamp
 } from "./firebase.js";
 
-const DRIVE_API_URL = "https://script.google.com/macros/s/AKfycby39zq7S_lZQ9l8kqm7bLICNZ-kEAzA0e_JAVtYjN9l0DMN_GPPHsYEqwmtgi6lHSdaIg/exec";
+const COLLECTION_NAME = "personnel";
 const LOCAL_CACHE_KEY = "slns_ranawickrama_hardline_cache_v1";
 
 const RANK_SENIORITY = [
@@ -136,20 +145,15 @@ const dom = {
 let personnelData = [];
 let enrichedCache = [];
 let currentDayCategoryFilter = "ALL";
-let currentDbVersion = null;
-let autoRefreshTimer = null;
-let activeRequests = 0;
-let foregroundRequests = 0;
-let latestRequestSeq = 0;
-let latestWriteSeq = 0;
+let unsubscribeFirestore = null;
 let isExtendSickMode = false;
 
 // =========================================
 // Local Cache & Sync UI Helpers
 // =========================================
-function saveLocalCache(records, version) {
+function saveLocalCache(records) {
     try {
-        localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify({ records, version }));
+        localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify({ records }));
     } catch (_) {}
 }
 
@@ -160,7 +164,6 @@ function loadLocalCache() {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed.records) && parsed.records.length > 0) {
             personnelData = sortPersonnelList(parsed.records);
-            currentDbVersion = parsed.version || null;
             recomputeAndRender();
             return true;
         }
@@ -173,147 +176,49 @@ function setSyncUI(syncing, statusNote = "") {
     dom.syncDriveBtn.disabled = syncing;
     dom.syncDriveBtn.classList.toggle("is-syncing", syncing);
     if (syncing) {
-        dom.syncDriveBtn.title = "Syncing with SLNS_RANARISI_HARDLINE_DB.json...";
+        dom.syncDriveBtn.title = "Syncing with Firebase Firestore...";
     } else if (statusNote) {
         dom.syncDriveBtn.title = statusNote;
     }
 }
 
 // =========================================
-// Google Drive Apps Script API Client (Smart Version Check)
+// Firebase Firestore Real-time Sync
 // =========================================
-async function callDriveApi(payload, { silent = false } = {}) {
-    if (!auth.currentUser) throw new Error("User not signed in.");
+function startFirestoreSync() {
+    stopFirestoreSync();
+    loadLocalCache();
+    setSyncUI(true);
 
-    const seq = ++latestRequestSeq;
-    const isWrite = payload.action !== "list";
-    if (isWrite) latestWriteSeq = seq;
+    const colRef = collection(db, COLLECTION_NAME);
+    unsubscribeFirestore = onSnapshot(
+        colRef,
+        (snapshot) => {
+            const records = snapshot.docs.map(docSnap => ({
+                id: docSnap.id,
+                ...docSnap.data()
+            }));
+            personnelData = sortPersonnelList(records);
+            saveLocalCache(personnelData);
+            recomputeAndRender();
 
- activeRequests++;
-    if (!silent) {
-        callDriveApi._fg = (callDriveApi._fg || 0) + 1;
-        setSyncUI(true);
-    }
-
-    try {
-        const token = await auth.currentUser.getIdToken();
-        const resp = await fetch(DRIVE_API_URL, {
-            method: "POST",
-            headers: { "Content-Type": "text/plain;charset=utf-8" },
-            body: JSON.stringify({ ...payload, token })
-        });
-        if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}: Server error`);
-        }
-
-        const rawText = await resp.text();
-        let result;
-        try {
-            result = JSON.parse(rawText);
-        } catch (_) {
-            throw new Error("Invalid response received from Google Apps Script.");
-        }
-
-        if (!result.ok) {
-            throw new Error(result.error || "Google Drive API Error");
-        }
-
-        // Ignore stale background list response if a newer write already started
-        if (!isWrite && seq < latestWriteSeq) {
-            return result;
-        }
-
-        if (result.version) {
-            currentDbVersion = result.version;
-        }
-
-        if (result.changed !== false && Array.isArray(result.records)) {
-            // Safety Guard: Delete නොවන request එකකදී server එකෙන් 0 records ආවොත් local data මකන්න එපා
-            if (payload.action !== "delete" && result.records.length === 0 && personnelData.length > 0) {
-                console.warn("Blocked empty records overwrite from server.");
-            } else {
-                personnelData = sortPersonnelList(result.records);
-                saveLocalCache(personnelData, currentDbVersion);
-                recomputeAndRender();
-            }
-        } else if (isWrite) {
-            await syncFromDrive({ silent: true, force: true });
-        }
-
-        const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-        if ((callDriveApi._fg || 0) <= (silent ? 0 : 1)) {
-            setSyncUI(false, `Synced with SLNS_RANARISI_HARDLINE_DB.json at ${timeStr}`);
-        }
-        return result;
-    } catch (err) {
-        console.error("Drive API Error:", err);
-        if ((callDriveApi._fg || 0) <= (silent ? 0 : 1)) {
-            setSyncUI(false, `Sync failed (showing cached data): ${err.message}`);
-        }
-        if (!silent) {
-            throw err;
-        }
-        return null;
-    } finally {
-        activeRequests = Math.max(0, activeRequests - 1);
-        if (!silent) {
-            callDriveApi._fg = Math.max(0, (callDriveApi._fg || 0) - 1);
-            if (callDriveApi._fg === 0) {
-                dom.syncDriveBtn?.classList.remove("is-syncing");
-                if (dom.syncDriveBtn) dom.syncDriveBtn.disabled = false;
+            const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+            setSyncUI(false, `Firebase Real-time Synced at ${timeStr}`);
+        },
+        (err) => {
+            console.error("Firestore Sync Error:", err);
+            setSyncUI(false, `Firebase sync error: ${err.message}`);
+            if (personnelData.length === 0) {
+                dom.personnelTableBody.innerHTML = `<tr><td colspan="8" class="empty-row t-rose">Firebase sync error: ${escapeHtml(err.message)}</td></tr>`;
             }
         }
-    }
+    );
 }
 
-async function syncFromDrive({ silent = false, force = false } = {}) {
-    if (activeRequests > 0 && silent) return;
-    const payload = { action: "list" };
-    if (!force && currentDbVersion) {
-        payload.clientVersion = currentDbVersion;
-    }
-    try {
-        await callDriveApi(payload, { silent });
-    } catch (err) {
-        if (personnelData.length === 0) {
-            dom.personnelTableBody.innerHTML = `<tr><td colspan="8" class="empty-row t-rose">Google Drive sync error: ${escapeHtml(err.message)}</td></tr>`;
-        } else {
-            alert("Google Drive sync failed (showing last cached data): " + err.message);
-        }
-    }
-}
-
-function handleVisibilitySync() {
-    if (document.visibilityState === "visible" && auth.currentUser) {
-        syncFromDrive({ silent: true });
-    }
-}
-
-function handleOnlineSync() {
-    if (auth.currentUser) {
-        syncFromDrive({ silent: true });
-    }
-}
-
-function startAutoSync() {
-    stopAutoSync();
-    const hasCached = loadLocalCache();
-    syncFromDrive({ silent: hasCached, force: true });
-    document.addEventListener("visibilitychange", handleVisibilitySync);
-    window.addEventListener("online", handleOnlineSync);
-    autoRefreshTimer = setInterval(() => {
-        if (document.visibilityState === "visible" && auth.currentUser) {
-            syncFromDrive({ silent: true });
-        }
-    }, 10000);
-}
-
-function stopAutoSync() {
-    document.removeEventListener("visibilitychange", handleVisibilitySync);
-    window.removeEventListener("online", handleOnlineSync);
-    if (autoRefreshTimer) {
-        clearInterval(autoRefreshTimer);
-        autoRefreshTimer = null;
+function stopFirestoreSync() {
+    if (unsubscribeFirestore) {
+        unsubscribeFirestore();
+        unsubscribeFirestore = null;
     }
 }
 
@@ -528,7 +433,7 @@ function getEffectiveState(p, refDate) {
 }
 
 // =========================================
-// Dashboard Rendering (Split for Speed)
+// Dashboard Rendering
 // =========================================
 function updateFilterUI() {
     dom.activeFilterBadge.textContent = currentDayCategoryFilter === "ALL"
@@ -1146,7 +1051,8 @@ async function handleLeaveFormSubmit(e) {
             travelHomeDate: isTravelLeave ? addDaysToDateStr(startStr, -1) : "",
             leaveStartDate: startStr,
             leaveDays: days,
-            travelingDate: isTravelLeave ? addDaysToDateStr(startStr, days) : ""
+            travelingDate: isTravelLeave ? addDaysToDateStr(startStr, days) : "",
+            updatedAt: serverTimestamp()
         };
 
         if (person) {
@@ -1184,17 +1090,18 @@ async function handleLeaveFormSubmit(e) {
             }
         }
 
-        await callDriveApi({ action: "update", id: personId, data: updatePayload });
+        await updateDoc(doc(db, COLLECTION_NAME, personId), updatePayload);
         resetAllFilters();
         closeAddLeaveModal();
     } catch (err) {
         console.error("Save Leave Error:", err);
-        alert("Failed to save leave record: " + err.message);
+        alert("Failed to save leave record to Firebase: " + err.message);
     } finally {
         dom.saveLeaveBtn.disabled = false;
         dom.saveLeaveBtn.textContent = "Confirm & Save Leave";
     }
 }
+
 // =========================================
 // Add / Edit Personnel Modal
 // =========================================
@@ -1420,20 +1327,25 @@ async function handlePersonFormSubmit(e) {
         attachedBase: keepAttachInfo ? dom.attachedBase.value.trim().toUpperCase() : "",
         attachDate: keepAttachInfo ? dom.attachDate.value : "",
         lastReturnedDate: lastReturnedVal,
-        weekendDeductionDays: deductionVal
+        weekendDeductionDays: deductionVal,
+        updatedAt: serverTimestamp()
     };
 
     dom.savePersonBtn.disabled = true;
     dom.savePersonBtn.textContent = "Saving...";
 
-  try {
-        if (docId) await callDriveApi({ action: "update", id: docId, data });
-        else await callDriveApi({ action: "add", data });
+    try {
+        if (docId) {
+            await updateDoc(doc(db, COLLECTION_NAME, docId), data);
+        } else {
+            data.createdAt = serverTimestamp();
+            await addDoc(collection(db, COLLECTION_NAME), data);
+        }
         resetAllFilters();
         closeModal();
     } catch (err) {
         console.error("Save Record Error:", err);
-        alert("Failed to save personnel record: " + err.message);
+        alert("Failed to save personnel record to Firebase: " + err.message);
     } finally {
         dom.savePersonBtn.disabled = false;
         dom.savePersonBtn.textContent = "Save Record";
@@ -1462,7 +1374,8 @@ async function markReturned(id, leaveEndDate) {
         leaveStartDate: "",
         leaveDays: "",
         travelingDate: "",
-        preLeaveStatus: ""
+        preLeaveStatus: "",
+        updatedAt: serverTimestamp()
     };
     if (restoredStatus !== "Temp Attached") {
         payload.attachedBase = "";
@@ -1470,7 +1383,7 @@ async function markReturned(id, leaveEndDate) {
     }
 
     try {
-        await callDriveApi({ action: "update", id, data: payload });
+        await updateDoc(doc(db, COLLECTION_NAME, id), payload);
     } catch (err) {
         console.error("Mark Returned Error:", err);
         alert("Failed to update return status: " + err.message);
@@ -1498,7 +1411,8 @@ async function markDaysReturned(id) {
         leaveStartDate: "",
         leaveDays: "",
         travelingDate: "",
-        preLeaveStatus: ""
+        preLeaveStatus: "",
+        updatedAt: serverTimestamp()
     };
     if (restoredStatus !== "Temp Attached") {
         payload.attachedBase = "";
@@ -1506,7 +1420,7 @@ async function markDaysReturned(id) {
     }
 
     try {
-        await callDriveApi({ action: "update", id, data: payload });
+        await updateDoc(doc(db, COLLECTION_NAME, id), payload);
     } catch (err) {
         console.error("Mark Days Returned Error:", err);
         alert("Failed to update days leave return status: " + err.message);
@@ -1525,17 +1439,14 @@ async function confirmSickReturned(id) {
     }
 
     try {
-        await callDriveApi({
-            action: "update",
-            id,
-            data: {
-                status: restoredStatus,
-                travelHomeDate: "",
-                leaveStartDate: "",
-                leaveDays: "",
-                travelingDate: "",
-                preLeaveStatus: ""
-            }
+        await updateDoc(doc(db, COLLECTION_NAME, id), {
+            status: restoredStatus,
+            travelHomeDate: "",
+            leaveStartDate: "",
+            leaveDays: "",
+            travelingDate: "",
+            preLeaveStatus: "",
+            updatedAt: serverTimestamp()
         });
     } catch (err) {
         console.error("Confirm Sick Return Error:", err);
@@ -1561,18 +1472,15 @@ async function confirmWeekendReturned(id) {
     }
 
     try {
-        await callDriveApi({
-            action: "update",
-            id,
-            data: {
-                status: restoredStatus,
-                weekendDeductionDays: newTotalDeduct,
-                travelHomeDate: "",
-                leaveStartDate: "",
-                leaveDays: "",
-                travelingDate: "",
-                preLeaveStatus: ""
-            }
+        await updateDoc(doc(db, COLLECTION_NAME, id), {
+            status: restoredStatus,
+            weekendDeductionDays: newTotalDeduct,
+            travelHomeDate: "",
+            leaveStartDate: "",
+            leaveDays: "",
+            travelingDate: "",
+            preLeaveStatus: "",
+            updatedAt: serverTimestamp()
         });
     } catch (err) {
         console.error("Confirm Weekend Return Error:", err);
@@ -1583,15 +1491,15 @@ async function confirmWeekendReturned(id) {
 async function deletePerson(id) {
     if (!confirm("Are you sure you want to delete this record?")) return;
     try {
-        await callDriveApi({ action: "delete", id });
+        await deleteDoc(doc(db, COLLECTION_NAME, id));
     } catch (err) {
         console.error("Delete Record Error:", err);
-        alert("Failed to delete record: " + err.message);
+        alert("Failed to delete record from Firebase: " + err.message);
     }
 }
 
 // =========================================
-// JSON & CSV Import / Export
+// JSON & CSV Import / Export (Batch Save to Firestore)
 // =========================================
 function parseCSVLine(line) {
     const out = [];
@@ -1688,18 +1596,36 @@ async function handleCSVImport(event) {
             alert("No valid personnel records found in file.");
             return;
         }
-        if (!confirm(`Import ${records.length} personnel records into Google Drive?\n(Existing Official Numbers will be skipped.)`)) {
+        if (!confirm(`Import ${records.length} personnel records into Firebase?\n(Existing Official Numbers will be skipped.)`)) {
             return;
         }
 
-        const res = await callDriveApi({ action: "bulkImport", records });
-        if (res) {
-            alert(`Import complete! Added ${res.added} new records to Google Drive.`);
+        setSyncUI(true);
+        const existingOffNos = new Set(personnelData.map(p => (p.officialNo || "").trim().toUpperCase()));
+        const toAdd = records.filter(r => !existingOffNos.has(r.officialNo));
+
+        // Firestore supports up to 500 writes per batch
+        const CHUNK_SIZE = 450;
+        for (let i = 0; i < toAdd.length; i += CHUNK_SIZE) {
+            const batch = writeBatch(db);
+            const chunk = toAdd.slice(i, i + CHUNK_SIZE);
+            chunk.forEach(item => {
+                const newDocRef = doc(collection(db, COLLECTION_NAME));
+                batch.set(newDocRef, {
+                    ...item,
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp()
+                });
+            });
+            await batch.commit();
         }
+
+        alert(`Import complete! Added ${toAdd.length} new records to Firebase.`);
     } catch (err) {
         console.error("Import Error:", err);
         alert("Import failed: " + err.message);
     } finally {
+        setSyncUI(false);
         event.target.value = "";
     }
 }
@@ -1774,7 +1700,7 @@ function exportToCSV() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `SLNS_RANARISI_HARD-LINE_${refDate}.csv`;
+    link.download = `SLNS_RANAWICKRAMA_HARD-LINE_${refDate}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1782,21 +1708,20 @@ function exportToCSV() {
 }
 
 // =========================================
-// Auth & Google Drive Sync Lifecycle
+// Auth & Firebase Lifecycle
 // =========================================
 onAuthStateChanged(auth, (user) => {
     dom.authLoader.classList.add("hidden");
     if (user) {
         dom.loginScreen.classList.add("hidden");
         dom.appContainer.classList.remove("hidden");
-        startAutoSync();
+        startFirestoreSync();
     } else {
-        stopAutoSync();
+        stopFirestoreSync();
         localStorage.removeItem(LOCAL_CACHE_KEY);
         personnelData = [];
         enrichedCache = [];
         currentDayCategoryFilter = "ALL";
-        currentDbVersion = null;
         isExtendSickMode = false;
 
         dom.loginForm.reset();
@@ -1846,7 +1771,8 @@ dom.referenceDate.addEventListener("change", () => {
 dom.addLeaveBtn.addEventListener("click", openAddLeaveModal);
 dom.addPersonnelBtn.addEventListener("click", openModal);
 if (dom.syncDriveBtn) {
-    dom.syncDriveBtn.addEventListener("click", () => syncFromDrive({ force: true }));
+    dom.syncDriveBtn.title = "Refresh Firebase Sync";
+    dom.syncDriveBtn.addEventListener("click", () => startFirestoreSync());
 }
 if (dom.importCsvBtn && dom.csvFileInput) {
     dom.importCsvBtn.addEventListener("click", () => dom.csvFileInput.click());
